@@ -15,6 +15,7 @@
  */
 package org.apache.axis.wsdl.toJava;
 
+import org.apache.axis.Constants;
 import org.apache.axis.deployment.wsdd.WSDDConstants;
 import org.apache.axis.description.OperationDesc;
 import org.apache.axis.description.ServiceDesc;
@@ -33,6 +34,7 @@ import org.apache.axis.model.wsdd.WSDDUtil;
 import org.apache.axis.utils.JavaUtils;
 import org.apache.axis.utils.Messages;
 import org.apache.axis.utils.StringUtils;
+import org.apache.axis.utils.XMLUtils;
 import org.apache.axis.wsdl.symbolTable.BindingEntry;
 import org.apache.axis.wsdl.symbolTable.FaultInfo;
 import org.apache.axis.wsdl.symbolTable.Parameter;
@@ -41,6 +43,12 @@ import org.apache.axis.wsdl.symbolTable.SchemaUtils;
 import org.apache.axis.wsdl.symbolTable.SymbolTable;
 import org.apache.axis.wsdl.symbolTable.TypeEntry;
 import org.apache.commons.logging.Log;
+import org.w3c.dom.Attr;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NamedNodeMap;
+import org.w3c.dom.Node;
+import org.xml.sax.InputSource;
 
 import javax.wsdl.Binding;
 import javax.wsdl.BindingOperation;
@@ -57,11 +65,14 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.io.StringReader;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Vector;
 
@@ -71,6 +82,8 @@ import java.util.Vector;
 public class JavaDeployWriter extends JavaWriter {
     /** Field log */
     protected static Log log = LogFactory.getLog(JavaDeployWriter.class.getName());
+
+    private static final String LINE_SEPARATOR = System.getProperty("line.separator");
 
     /** Field definition */
     protected Definition definition;
@@ -155,8 +168,169 @@ public class JavaDeployWriter extends JavaWriter {
     protected void writeFileBody(PrintWriter pw) throws IOException {
         Deployment deployment = WSDDFactory.INSTANCE.createDeployment();
         writeDeployServices(deployment);
-        WSDDUtil.save(deployment, pw);
+        StringWriter writer = new StringWriter();
+        WSDDUtil.save(deployment, writer);
+        pw.print(localizeNamespaceDeclarations(writer.toString()));
     }    // writeFileBody
+
+    /**
+     * Moves the namespace declarations that EMF writes on the root element onto each
+     * top-level element (the generated services). QName-valued attributes such as
+     * <code>provider="java:RPC"</code> or the <code>qname</code> of a type mapping then
+     * stay resolvable when a service element is copied into another WSDD document, for
+     * example when it is merged into a server-config.wsdd. The declaration of the root
+     * element's own prefix stays on the root. Consumers that read the whole document see
+     * the same namespace bindings as before.
+     * <p>
+     * The input must be WSDD written by {@link WSDDUtil#save}; this method is not meant
+     * for untrusted XML. If the post-processing fails, or if the result would not load
+     * as the same deployment, a warning is logged and the input is returned unchanged.
+     *
+     * @param wsdd the deployment descriptor as serialized by EMF
+     * @return the deployment descriptor with the namespace declarations moved onto its
+     *         top-level elements
+     */
+    static String localizeNamespaceDeclarations(String wsdd) {
+        try {
+            Document document = XMLUtils.newDocument(new InputSource(new StringReader(wsdd)));
+            Element root = document.getDocumentElement();
+            List declarations = new ArrayList();
+            NamedNodeMap rootAttributes = root.getAttributes();
+            for (int i = 0; i < rootAttributes.getLength(); i++) {
+                Attr attribute = (Attr) rootAttributes.item(i);
+                if (Constants.NS_URI_XMLNS.equals(attribute.getNamespaceURI())
+                        && "xmlns".equals(attribute.getPrefix())
+                        && !attribute.getLocalName().equals(root.getPrefix())) {
+                    declarations.add(attribute);
+                }
+            }
+            if (declarations.isEmpty()) {
+                return wsdd;
+            }
+            for (Node child = root.getFirstChild(); child != null; child = child.getNextSibling()) {
+                if (child.getNodeType() == Node.ELEMENT_NODE) {
+                    Element element = (Element) child;
+                    for (Iterator it = declarations.iterator(); it.hasNext();) {
+                        Attr declaration = (Attr) it.next();
+                        if (!element.hasAttributeNS(Constants.NS_URI_XMLNS, declaration.getLocalName())) {
+                            element.setAttributeNS(Constants.NS_URI_XMLNS, declaration.getName(),
+                                    declaration.getValue());
+                        }
+                    }
+                }
+            }
+            // Move rather than copy: XML tools may drop declarations that are already in scope
+            for (Iterator it = declarations.iterator(); it.hasNext();) {
+                root.removeAttributeNode((Attr) it.next());
+            }
+            // Not a JAXP Transformer: the JDK's serializer drops the declarations of prefixes
+            // starting with "xml", such as the "xml-soap" prefix that EMF uses for Map types
+            StringBuffer buffer = new StringBuffer(wsdd.length());
+            for (Node node = document.getFirstChild(); node != null; node = node.getNextSibling()) {
+                write(node, buffer);
+            }
+            buffer.append(LINE_SEPARATOR);
+            String localized = buffer.toString();
+            if (!reserialize(localized).equals(reserialize(wsdd))) {
+                log.warn("Moving the namespace declarations in deploy.wsdd onto its services would"
+                        + " change the deployment; writing it unchanged");
+                return wsdd;
+            }
+            return localized;
+        } catch (Exception e) {
+            log.warn("Unable to move the namespace declarations in deploy.wsdd onto its services;"
+                    + " writing it unchanged", e);
+            return wsdd;
+        }
+    }
+
+    /**
+     * Loads a deployment descriptor and saves it again, which yields the same result for
+     * documents that describe the same deployment.
+     */
+    private static String reserialize(String wsdd) throws IOException {
+        StringWriter writer = new StringWriter();
+        WSDDUtil.save(WSDDUtil.load(new InputSource(new StringReader(wsdd))), writer);
+        return writer.toString();
+    }
+
+    /**
+     * Writes a node exactly as it is in the DOM, including its prefixes and namespace
+     * declarations. Like EMF, it writes characters outside ASCII as character references.
+     */
+    private static void write(Node node, StringBuffer out) {
+        switch (node.getNodeType()) {
+            case Node.ELEMENT_NODE:
+                out.append('<').append(node.getNodeName());
+                NamedNodeMap attributes = node.getAttributes();
+                for (int i = 0; i < attributes.getLength(); i++) {
+                    Node attribute = attributes.item(i);
+                    out.append(' ').append(attribute.getNodeName()).append("=\"");
+                    escape(attribute.getNodeValue(), true, out);
+                    out.append('"');
+                }
+                if (node.hasChildNodes()) {
+                    out.append('>');
+                    for (Node child = node.getFirstChild(); child != null; child = child.getNextSibling()) {
+                        write(child, out);
+                    }
+                    out.append("</").append(node.getNodeName()).append('>');
+                } else {
+                    out.append("/>");
+                }
+                break;
+            case Node.TEXT_NODE:
+            case Node.CDATA_SECTION_NODE:
+                escape(node.getNodeValue(), false, out);
+                break;
+            default:
+                throw new IllegalArgumentException("Unexpected node type " + node.getNodeType());
+        }
+    }
+
+    private static void escape(String value, boolean attribute, StringBuffer out) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '&':
+                    out.append("&amp;");
+                    break;
+                case '<':
+                    out.append("&lt;");
+                    break;
+                case '>':
+                    out.append("&gt;");
+                    break;
+                case '"':
+                    out.append("&quot;");
+                    break;
+                case '\t':
+                    out.append("&#x9;");
+                    break;
+                case '\r':
+                    out.append("&#xD;");
+                    break;
+                case '\n':
+                    // EMF indents with the platform line separator; parsers read it as a line feed
+                    out.append(attribute ? "&#xA;" : LINE_SEPARATOR);
+                    break;
+                default:
+                    if (c < 0x80) {
+                        out.append(c);
+                    } else {
+                        int codePoint = c;
+                        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < value.length()) {
+                            char low = value.charAt(i + 1);
+                            if (low >= 0xDC00 && low <= 0xDFFF) {
+                                codePoint = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                                i++;
+                            }
+                        }
+                        out.append("&#x").append(Integer.toHexString(codePoint)).append(';');
+                    }
+            }
+        }
+    }
 
     /**
      * Write out deployment and undeployment instructions for each WSDL service

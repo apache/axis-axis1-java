@@ -4,6 +4,7 @@
 
 - **AXIS-2875 — Java 6 compatibility:** Updated the SAAJ dependency and test configuration, and renamed a method that conflicts with a Java 6 superclass method.
 - **AXIS-2909 — concurrency:** `JavaServiceDesc` copies operation overloads to an array before sorting, avoiding concurrent modification issues when requests access the shared overload collection.
+- **WSDL2Java `deploy.wsdd` namespace declarations:** `JavaDeployWriter` moves the namespace declarations that EMF writes on the root `<deployment>` element onto each generated `<service>`, including prefixes that start with `xml`, such as `xml-soap` for Axis `Map` types. A service copied into another WSDD document, such as a merged `server-config.wsdd`, keeps the bindings for its QName-valued attributes instead of failing to deploy with `Null qualified name specified`. If the post-processing fails or would change the loaded deployment, a warning is logged and the descriptor is written unchanged. Regression tests cover WSDL2Java output, escaped content and a service merged into another deployment.
 
 ## Security fixes
 
